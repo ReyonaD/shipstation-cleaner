@@ -1,0 +1,12 @@
+{
+  "name": "shipstation-cleaner",
+  "version": "1.0.0",
+  "description": "ShipStation Etsy item options cleaner - removes Pictures URLs from packing slips",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

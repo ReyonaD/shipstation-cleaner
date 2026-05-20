@@ -1,0 +1,303 @@
+// ShipStation Etsy Item Options Cleaner
+// Railway Cron Job - cleans Pictures URLs from item options on each run
+//
+// Env vars (Railway Variables):
+//   SS_API_KEY        ShipStation API key
+//   SS_API_SECRET     ShipStation API secret
+//   CLEANED_TAG_NAME  Optional, default "options_cleaned"
+//   BACKFILL_DAYS     Optional, default 2
+//   MAX_RUNTIME_MS    Optional, default 600000 (10 min)
+//   MODE              "incremental" (default) or "full"
+//                     incremental = only scan last BACKFILL_DAYS days
+//                     full = scan all stores from start, resume-supported
+
+const SS_BASE = 'https://ssapi.shipstation.com';
+
+const CONFIG = {
+  apiKey: process.env.SS_API_KEY,
+  apiSecret: process.env.SS_API_SECRET,
+  cleanedTagName: process.env.CLEANED_TAG_NAME || 'options_cleaned',
+  backfillDays: parseInt(process.env.BACKFILL_DAYS || '2', 10),
+  maxRuntimeMs: parseInt(process.env.MAX_RUNTIME_MS || '600000', 10),
+  mode: process.env.MODE || 'incremental',
+  orderStatuses: ['awaiting_shipment', 'on_hold'],
+};
+
+const startTime = Date.now();
+const elapsed = () => Math.round((Date.now() - startTime) / 1000);
+const log = (msg) => console.log(`[${elapsed()}s] ${msg}`);
+
+if (!CONFIG.apiKey || !CONFIG.apiSecret) {
+  console.error('Missing env vars: SS_API_KEY and SS_API_SECRET');
+  process.exit(1);
+}
+
+const authHeader = 'Basic ' + Buffer.from(`${CONFIG.apiKey}:${CONFIG.apiSecret}`).toString('base64');
+
+// ============== SHIPSTATION API ==============
+
+async function ssRequest(method, path, payload) {
+  const url = SS_BASE + path;
+  const opts = {
+    method,
+    headers: {
+      Authorization: authHeader,
+      'Content-Type': 'application/json',
+    },
+  };
+  if (payload !== undefined) opts.body = JSON.stringify(payload);
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const res = await fetch(url, opts);
+
+    if (res.status === 429) {
+      const reset = parseInt(res.headers.get('X-Rate-Limit-Reset') || '10', 10);
+      log(`Rate limited, waiting ${reset}s...`);
+      await sleep((reset + 1) * 1000);
+      continue;
+    }
+
+    if (res.ok) {
+      const text = await res.text();
+      return text ? JSON.parse(text) : null;
+    }
+
+    const errText = await res.text();
+    throw new Error(`ShipStation ${method} ${path} HTTP ${res.status}: ${errText}`);
+  }
+  throw new Error('Rate limit exceeded, giving up');
+}
+
+async function resolveEtsyStoreIds() {
+  const stores = await ssRequest('GET', '/stores?showInactive=false');
+  return stores
+    .filter((s) => /etsy/i.test(s.marketplaceName || '') || /etsy/i.test(s.storeName || ''))
+    .map((s) => s.storeId);
+}
+
+async function ensureTag(tagName) {
+  const tags = await ssRequest('GET', '/accounts/listtags');
+  const found = tags.find((t) => t.name === tagName);
+  if (found) return found.tagId;
+  throw new Error(
+    `Tag '${tagName}' does not exist in ShipStation. ` +
+    `Create it manually under Settings > Orders > Order Tags.`
+  );
+}
+
+async function listOrders({ storeId, status, page, pageSize, modifyDateStart }) {
+  const params = new URLSearchParams({
+    storeId: String(storeId),
+    orderStatus: status,
+    page: String(page),
+    pageSize: String(pageSize),
+    sortBy: 'ModifyDate',
+    sortDir: 'ASC',
+  });
+  if (modifyDateStart) params.set('modifyDateStart', modifyDateStart);
+
+  const res = await ssRequest('GET', '/orders?' + params.toString());
+  return res?.orders || [];
+}
+
+async function updateOrder(order) {
+  return ssRequest('POST', '/orders/createorder', order);
+}
+
+async function tagOrder(orderId, tagId) {
+  return ssRequest('POST', '/orders/addtag', { orderId, tagId });
+}
+
+// ============== CORE LOGIC ==============
+
+function cleanItemOptions(order) {
+  let changed = false;
+  if (!order.items?.length) return { order, changed: false };
+
+  for (const item of order.items) {
+    if (!item.options?.length) continue;
+    const before = item.options.length;
+    const filtered = [];
+
+    for (const opt of item.options) {
+      const name = (opt.name || '').toString();
+      const value = (opt.value || '').toString();
+
+      // Pictures option (Etsy photo upload field)
+      if (/^pictures?$/i.test(name.trim())) {
+        changed = true;
+        continue;
+      }
+      if (/etsystatic\.com/i.test(value)) {
+        changed = true;
+        continue;
+      }
+      // Standalone "version=0" option
+      if (/^version=?\d*$/i.test(name.trim()) || /^version=?\d*$/i.test(value.trim())) {
+        changed = true;
+        continue;
+      }
+
+      // Strip URL or version fragments embedded in value
+      let cleanedValue = value
+        .replace(/Pictures?:\s*https?:\/\/\S+/gi, '')
+        .replace(/https?:\/\/i\.etsystatic\.com\/\S+/gi, '')
+        .replace(/version=\d+/gi, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+
+      if (cleanedValue !== value) changed = true;
+      if (cleanedValue === '') continue;
+      filtered.push({ name: opt.name, value: cleanedValue });
+    }
+
+    if (filtered.length !== before) changed = true;
+    item.options = filtered;
+  }
+
+  return { order, changed };
+}
+
+// ============== UTIL ==============
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function daysAgo(n) {
+  const d = new Date();
+  d.setDate(d.getDate() - n);
+  return d.toISOString().slice(0, 10);
+}
+
+function timeRemaining() {
+  return CONFIG.maxRuntimeMs - (Date.now() - startTime);
+}
+
+// ============== MAIN ==============
+
+async function main() {
+  log('=================================');
+  log(`ShipStation Cleaner starting (mode: ${CONFIG.mode})`);
+  log('=================================');
+
+  log('[1/3] Fetching Etsy store IDs...');
+  const etsyStoreIds = await resolveEtsyStoreIds();
+  log(`  -> Found ${etsyStoreIds.length} Etsy stores`);
+
+  if (etsyStoreIds.length === 0) {
+    log('!! No Etsy stores found, exiting');
+    return;
+  }
+
+  log(`[2/3] Resolving tag '${CONFIG.cleanedTagName}'...`);
+  const cleanedTagId = await ensureTag(CONFIG.cleanedTagName);
+  log(`  -> Tag ID: ${cleanedTagId}`);
+
+  log('[3/3] Scanning stores...');
+  const fromDate = daysAgo(CONFIG.backfillDays);
+  log(`  Date filter: modifyDate >= ${fromDate}`);
+
+  let totalProcessed = 0;
+  let totalUpdated = 0;
+  let totalSkipped = 0;
+  let totalErrors = 0;
+  let timedOut = false;
+
+  storeLoop: for (let i = 0; i < etsyStoreIds.length; i++) {
+    const storeId = etsyStoreIds[i];
+
+    if (timeRemaining() < 5000) {
+      log(`!! Out of time, ${etsyStoreIds.length - i} stores not scanned`);
+      timedOut = true;
+      break;
+    }
+
+    log(`[Store ${i + 1}/${etsyStoreIds.length}] storeId=${storeId}`);
+    let storeProcessed = 0;
+    let storeUpdated = 0;
+
+    for (const status of CONFIG.orderStatuses) {
+      let page = 1;
+      while (true) {
+        if (timeRemaining() < 5000) {
+          timedOut = true;
+          break storeLoop;
+        }
+
+        const orders = await listOrders({
+          storeId,
+          status,
+          page,
+          pageSize: 100,
+          modifyDateStart: fromDate,
+        });
+
+        if (orders.length === 0) break;
+        log(`  [${status}] page ${page}: ${orders.length} orders`);
+
+        for (const order of orders) {
+          if (timeRemaining() < 5000) {
+            timedOut = true;
+            break storeLoop;
+          }
+          totalProcessed++;
+          storeProcessed++;
+
+          if (order.tagIds?.includes(cleanedTagId)) {
+            totalSkipped++;
+            continue;
+          }
+
+          const result = cleanItemOptions(order);
+          if (!result.changed) {
+            try {
+              await tagOrder(order.orderId, cleanedTagId);
+            } catch (e) {
+              log(`    ! tag error ${order.orderNumber}: ${e.message}`);
+            }
+            totalSkipped++;
+            continue;
+          }
+
+          result.order.tagIds = [...(order.tagIds || []), cleanedTagId];
+
+          try {
+            await updateOrder(result.order);
+            totalUpdated++;
+            storeUpdated++;
+            log(`    + ${order.orderNumber}`);
+          } catch (e) {
+            totalErrors++;
+            log(`    ! ERROR ${order.orderNumber}: ${e.message}`);
+          }
+
+          await sleep(1600); // Rate limit protection (40 req/min)
+        }
+
+        if (orders.length < 100) break;
+        page++;
+      }
+    }
+
+    if (storeProcessed > 0) {
+      log(`  summary: ${storeProcessed} scanned, ${storeUpdated} cleaned`);
+    }
+  }
+
+  log('---------------------------------');
+  log(`DONE (${elapsed()} seconds)`);
+  log(`  Scanned    : ${totalProcessed}`);
+  log(`  Cleaned    : ${totalUpdated}`);
+  log(`  Skipped    : ${totalSkipped}`);
+  log(`  Errors     : ${totalErrors}`);
+  log(`  Timed out  : ${timedOut ? 'YES (next run will continue)' : 'no'}`);
+  log('---------------------------------');
+}
+
+main()
+  .then(() => process.exit(0))
+  .catch((err) => {
+    console.error('FATAL:', err.message, err.stack);
+    process.exit(1);
+  });
