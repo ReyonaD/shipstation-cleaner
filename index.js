@@ -112,7 +112,8 @@ async function tagOrder(orderId, tagId) {
 
 function cleanItemOptions(order) {
   let changed = false;
-  if (!order.items?.length) return { order, changed: false };
+  let uploadCount = 0;
+  if (!order.items?.length) return { order, changed: false, uploadCount: 0 };
 
   for (const item of order.items) {
     if (!item.options?.length) continue;
@@ -122,6 +123,10 @@ function cleanItemOptions(order) {
     for (const opt of item.options) {
       const name = (opt.name || '').toString();
       const value = (opt.value || '').toString();
+
+      // Count uploaded design files before stripping (each Etsy image URL = one file)
+      const urlMatches = value.match(/etsystatic\.com/gi);
+      if (urlMatches) uploadCount += urlMatches.length;
 
       // Pictures option (Etsy photo upload field)
       if (/^pictures?$/i.test(name.trim())) {
@@ -155,7 +160,7 @@ function cleanItemOptions(order) {
     item.options = filtered;
   }
 
-  return { order, changed };
+  return { order, changed, uploadCount };
 }
 
 // ============== UTIL ==============
@@ -258,6 +263,18 @@ async function main() {
             }
             totalSkipped++;
             continue;
+          }
+
+          // Record how many design files were uploaded, so staff can tell from
+          // the packing slip without opening Etsy (Pictures/URLs get stripped above).
+          if (result.uploadCount > 0) {
+            const noteLine = `Uploaded file quantity: ${result.uploadCount}`;
+            const existingNote = (result.order.internalNotes || '').trim();
+            if (!/Uploaded file quantity:/i.test(existingNote)) {
+              result.order.internalNotes = existingNote
+                ? `${existingNote}\n${noteLine}`
+                : noteLine;
+            }
           }
 
           result.order.tagIds = [...(order.tagIds || []), cleanedTagId];
