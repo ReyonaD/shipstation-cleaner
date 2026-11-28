@@ -72,24 +72,30 @@ Expected output:
 [2s]   -> Found 51 Etsy stores
 [3s] [2/3] Resolving tag 'options_cleaned'...
 [3s]   -> Tag ID: 122859
-[3s] [3/3] Scanning stores...
-[5s] [Store 1/51] storeId=485802
-[5s]   [awaiting_shipment] page 1: 3 orders
-[7s]     + 4068295670
-[9s]     + 4068295671
-[11s]   summary: 3 scanned, 2 cleaned
+[3s]   -> Weight tag 'weight_set' ID: 130809
+[3s]   -> Weight LIVE, default 4oz, rules: sweatshirt|crewneck=12oz
+[3s] [3/3] Scanning orders...
+[3s]   Date filter: modifyDate >= 2026-11-26
+[4s] [awaiting_shipment] page 1: 76 orders, 76 from Etsy stores
+[4s]     ~ 4068295670 weight 4oz -> 12oz (1x12oz (sweatshirt|crewneck))
+[4s]     + 4068295670
+[6s]     + 4068295671
+[11s]   [awaiting_shipment] summary: 76 scanned, 49 cleaned
 ...
 [180s] DONE (180 seconds)
 [180s]   Scanned    : 47
 [180s]   Cleaned    : 32
 [180s]   Skipped    : 15
+[180s]   Non-Etsy   : 0 (ignored)
 [180s]   Errors     : 0
 [180s]   Timed out  : no
 ```
 
 ## Notes
 
-- **Idempotent**: never re-processes the same order (thanks to the `options_cleaned` tag)
+- **Idempotent**: never re-processes the same order (thanks to the `options_cleaned` and `weight_set` tags)
+- **One listing, not one per store**: orders are listed across all stores (2 requests per page of 100) and filtered to Etsy stores in code, instead of 2 requests per store
+- **Weights**: items matching `WEIGHT_RULES` (default `sweatshirt|crewneck` = 12oz) are summed with `DEFAULT_ITEM_OZ` (4oz) for everything else; only the weight is written, service/package/dimensions stay as the automation rules set them. `WEIGHT_DRY_RUN=true` (default) only logs; set it to `false` to write. Orders tagged `weight_set` are never re-weighed, so manual weight edits are kept. `DRY_RUN=true` blocks every write for local testing.
 - **Resume-safe**: if a run times out, the next cron run picks up the remaining orders (sorted by ModifyDate ASC)
 - **Rate limit**: 1.6 second sleep stays within ShipStation's 40 req/min limit
 - **Shipped orders are skipped**: ShipStation API rejects updates to shipped/cancelled orders; only `awaiting_shipment` and `on_hold` are eligible

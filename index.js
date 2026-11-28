@@ -104,9 +104,10 @@ async function ensureTag(tagName) {
   );
 }
 
-async function listOrders({ storeId, status, page, pageSize, modifyDateStart }) {
+// Lists orders across ALL stores in one request per page. Filtering by Etsy store
+// happens client-side, which turns ~2 requests per store into ~2 requests total.
+async function listOrders({ status, page, pageSize, modifyDateStart }) {
   const params = new URLSearchParams({
-    storeId: String(storeId),
     orderStatus: status,
     page: String(page),
     pageSize: String(pageSize),
@@ -262,7 +263,7 @@ async function main() {
       CONFIG.weightRules.map((r) => `${r.label}=${r.oz}oz`).join(', '));
   }
 
-  log('[3/3] Scanning stores...');
+  log('[3/3] Scanning orders...');
   const fromDate = daysAgo(CONFIG.backfillDays);
   log(`  Date filter: modifyDate >= ${fromDate}`);
 
@@ -270,137 +271,133 @@ async function main() {
   let totalUpdated = 0;
   let totalSkipped = 0;
   let totalErrors = 0;
+  let totalNonEtsy = 0;
   let timedOut = false;
 
-  storeLoop: for (let i = 0; i < etsyStoreIds.length; i++) {
-    const storeId = etsyStoreIds[i];
+  const etsyStores = new Set(etsyStoreIds);
 
-    if (timeRemaining() < 5000) {
-      log(`!! Out of time, ${etsyStoreIds.length - i} stores not scanned`);
-      timedOut = true;
-      break;
-    }
+  statusLoop: for (const status of CONFIG.orderStatuses) {
+    let statusProcessed = 0;
+    let statusUpdated = 0;
+    let page = 1;
 
-    log(`[Store ${i + 1}/${etsyStoreIds.length}] storeId=${storeId}`);
-    let storeProcessed = 0;
-    let storeUpdated = 0;
-
-    for (const status of CONFIG.orderStatuses) {
-      let page = 1;
-      while (true) {
-        if (timeRemaining() < 5000) {
-          timedOut = true;
-          break storeLoop;
-        }
-
-        const orders = await listOrders({
-          storeId,
-          status,
-          page,
-          pageSize: 100,
-          modifyDateStart: fromDate,
-        });
-
-        if (orders.length === 0) break;
-        log(`  [${status}] page ${page}: ${orders.length} orders`);
-
-        for (const order of orders) {
-          if (timeRemaining() < 5000) {
-            timedOut = true;
-            break storeLoop;
-          }
-          totalProcessed++;
-          storeProcessed++;
-
-          const tags = order.tagIds || [];
-          const needsClean = !tags.includes(cleanedTagId);
-          const needsWeight = CONFIG.weightEnabled && !tags.includes(weightTagId);
-
-          if (!needsClean && !needsWeight) {
-            totalSkipped++;
-            continue;
-          }
-
-          // Calculate weight before cleaning (cleaning strips some options)
-          let weightChange = null;
-          if (needsWeight) {
-            const { totalOz, breakdown } = calculateWeight(order);
-            const currentOz = toOunces(order.weight);
-            if (totalOz > 0 && Math.abs(totalOz - currentOz) > 0.01) {
-              weightChange = { from: currentOz, to: totalOz, breakdown };
-            }
-            const svc = (order.serviceCode || '').toLowerCase();
-            if (totalOz > CONFIG.firstClassMaxOz && svc.includes('first_class')) {
-              log(`    ! WARN ${order.orderNumber}: ${totalOz}oz on First Class (${order.serviceCode}), check service`);
-            }
-          }
-
-          const result = needsClean
-            ? cleanItemOptions(order)
-            : { order, changed: false, uploadCount: 0 };
-
-          let writeWeight = false;
-          if (weightChange) {
-            log(`    ${CONFIG.weightDryRun ? '~ [dry-run]' : '~'} ${order.orderNumber} weight ` +
-              `${weightChange.from}oz -> ${weightChange.to}oz (${weightChange.breakdown})`);
-            if (!CONFIG.weightDryRun) {
-              result.order.weight = { value: weightChange.to, units: 'ounces' };
-              writeWeight = true;
-            }
-          }
-
-          // Tags to add. In dry-run the weight tag is not added, so the order is re-checked live later.
-          const addTags = [];
-          if (needsClean) addTags.push(cleanedTagId);
-          if (needsWeight && !CONFIG.weightDryRun) addTags.push(weightTagId);
-
-          if (!result.changed && !writeWeight) {
-            for (const t of addTags) {
-              try {
-                await tagOrder(order.orderId, t);
-                await sleep(1600);
-              } catch (e) {
-                log(`    ! tag error ${order.orderNumber}: ${e.message}`);
-              }
-            }
-            totalSkipped++;
-            continue;
-          }
-
-          // Record how many design files were uploaded, so staff can tell from
-          // the packing slip without opening Etsy (Pictures/URLs get stripped above).
-          if (result.uploadCount > 0) {
-            const noteLine = `Uploaded file quantity: ${result.uploadCount}`;
-            const existingNote = (result.order.internalNotes || '').trim();
-            if (!/Uploaded file quantity:/i.test(existingNote)) {
-              result.order.internalNotes = existingNote
-                ? `${existingNote}\n${noteLine}`
-                : noteLine;
-            }
-          }
-
-          result.order.tagIds = [...new Set([...tags, ...addTags])];
-
-          try {
-            await updateOrder(result.order);
-            totalUpdated++;
-            storeUpdated++;
-            log(`    + ${order.orderNumber}`);
-          } catch (e) {
-            totalErrors++;
-            log(`    ! ERROR ${order.orderNumber}: ${e.message}`);
-          }
-
-          await sleep(1600); // Rate limit protection (40 req/min)
-        }
-
-        if (orders.length < 100) break;
-        page++;
+    while (true) {
+      if (timeRemaining() < 5000) {
+        log(`!! Out of time while scanning ${status}`);
+        timedOut = true;
+        break statusLoop;
       }
+
+      const allOrders = await listOrders({
+        status,
+        page,
+        pageSize: 100,
+        modifyDateStart: fromDate,
+      });
+
+      if (allOrders.length === 0) break;
+
+      const orders = allOrders.filter((o) => etsyStores.has(o.advancedOptions?.storeId));
+      totalNonEtsy += allOrders.length - orders.length;
+      log(`[${status}] page ${page}: ${allOrders.length} orders, ${orders.length} from Etsy stores`);
+
+      for (const order of orders) {
+        if (timeRemaining() < 5000) {
+          log(`!! Out of time while scanning ${status}`);
+          timedOut = true;
+          break statusLoop;
+        }
+        totalProcessed++;
+        statusProcessed++;
+
+        const tags = order.tagIds || [];
+        const needsClean = !tags.includes(cleanedTagId);
+        const needsWeight = CONFIG.weightEnabled && !tags.includes(weightTagId);
+
+        if (!needsClean && !needsWeight) {
+          totalSkipped++;
+          continue;
+        }
+
+        // Calculate weight before cleaning (cleaning strips some options)
+        let weightChange = null;
+        if (needsWeight) {
+          const { totalOz, breakdown } = calculateWeight(order);
+          const currentOz = toOunces(order.weight);
+          if (totalOz > 0 && Math.abs(totalOz - currentOz) > 0.01) {
+            weightChange = { from: currentOz, to: totalOz, breakdown };
+          }
+          const svc = (order.serviceCode || '').toLowerCase();
+          if (totalOz > CONFIG.firstClassMaxOz && svc.includes('first_class')) {
+            log(`    ! WARN ${order.orderNumber}: ${totalOz}oz on First Class (${order.serviceCode}), check service`);
+          }
+        }
+
+        const result = needsClean
+          ? cleanItemOptions(order)
+          : { order, changed: false, uploadCount: 0 };
+
+        let writeWeight = false;
+        if (weightChange) {
+          log(`    ${CONFIG.weightDryRun ? '~ [dry-run]' : '~'} ${order.orderNumber} weight ` +
+            `${weightChange.from}oz -> ${weightChange.to}oz (${weightChange.breakdown})`);
+          if (!CONFIG.weightDryRun) {
+            result.order.weight = { value: weightChange.to, units: 'ounces' };
+            writeWeight = true;
+          }
+        }
+
+        // Tags to add. In dry-run the weight tag is not added, so the order is re-checked live later.
+        const addTags = [];
+        if (needsClean) addTags.push(cleanedTagId);
+        if (needsWeight && !CONFIG.weightDryRun) addTags.push(weightTagId);
+
+        if (!result.changed && !writeWeight) {
+          for (const t of addTags) {
+            try {
+              await tagOrder(order.orderId, t);
+              await sleep(1600);
+            } catch (e) {
+              log(`    ! tag error ${order.orderNumber}: ${e.message}`);
+            }
+          }
+          totalSkipped++;
+          continue;
+        }
+
+        // Record how many design files were uploaded, so staff can tell from
+        // the packing slip without opening Etsy (Pictures/URLs get stripped above).
+        if (result.uploadCount > 0) {
+          const noteLine = `Uploaded file quantity: ${result.uploadCount}`;
+          const existingNote = (result.order.internalNotes || '').trim();
+          if (!/Uploaded file quantity:/i.test(existingNote)) {
+            result.order.internalNotes = existingNote
+              ? `${existingNote}\n${noteLine}`
+              : noteLine;
+          }
+        }
+
+        result.order.tagIds = [...new Set([...tags, ...addTags])];
+
+        try {
+          await updateOrder(result.order);
+          totalUpdated++;
+          statusUpdated++;
+          log(`    + ${order.orderNumber}`);
+        } catch (e) {
+          totalErrors++;
+          log(`    ! ERROR ${order.orderNumber}: ${e.message}`);
+        }
+
+        await sleep(1600); // Rate limit protection (40 req/min)
+      }
+
+      if (allOrders.length < 100) break;
+      page++;
     }
 
-    if (storeProcessed > 0) {
-      log(`  summary: ${storeProcessed} scanned, ${storeUpdated} cleaned`);
+    if (statusProcessed > 0) {
+      log(`  [${status}] summary: ${statusProcessed} scanned, ${statusUpdated} cleaned`);
     }
   }
 
@@ -409,6 +406,7 @@ async function main() {
   log(`  Scanned    : ${totalProcessed}`);
   log(`  Cleaned    : ${totalUpdated}`);
   log(`  Skipped    : ${totalSkipped}`);
+  log(`  Non-Etsy   : ${totalNonEtsy} (ignored)`);
   log(`  Errors     : ${totalErrors}`);
   log(`  Timed out  : ${timedOut ? 'YES (next run will continue)' : 'no'}`);
   log('---------------------------------');
