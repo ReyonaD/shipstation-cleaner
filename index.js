@@ -27,13 +27,13 @@ const CONFIG = {
   // WEIGHT_DRY_RUN    "true" = only log weight changes, do not write (default "true")
   // DEFAULT_ITEM_OZ   weight of any item that matches no rule (default 4, t-shirt)
   // WEIGHT_RULES      JSON list, first match wins. Matched against item name, SKU and options.
-  //                   default: [{"match":"sweatshirt|crewneck","oz":12}]
+  //                   default: [{"match":"sweatshirt|crewneck","oz":16}]
   // WEIGHT_TAG_NAME   tag added after weight is set; orders with it are never re-weighed,
   //                   so manual weight edits in ShipStation are respected (default "weight_set")
   weightEnabled: (process.env.WEIGHT_ENABLED || 'true') === 'true',
   weightDryRun: (process.env.WEIGHT_DRY_RUN || 'true') === 'true' && process.env.DRY_RUN !== 'true',
   defaultItemOz: parseFloat(process.env.DEFAULT_ITEM_OZ || '4'),
-  weightRules: JSON.parse(process.env.WEIGHT_RULES || '[{"match":"sweatshirt|crewneck","oz":12}]')
+  weightRules: JSON.parse(process.env.WEIGHT_RULES || '[{"match":"sweatshirt|crewneck","oz":16}]')
     .map((r) => ({ re: new RegExp(r.match, 'i'), oz: Number(r.oz), label: r.match })),
   weightTagName: process.env.WEIGHT_TAG_NAME || 'weight_set',
   firstClassMaxOz: 15.99,
