@@ -26,7 +26,7 @@ const CONFIG = {
   // WEIGHT_ENABLED    "true" to calculate weights (default "true")
   // WEIGHT_DRY_RUN    "true" = only log weight changes, do not write (default "true")
   // WEIGHT_RULES      JSON list, first match wins. Matched against item name, SKU and options.
-  //                   default: [{"match":"sweatshirt|crewneck","oz":16}]
+  //                   default: [{"match":"sweatshirt|crewneck|hoodie","oz":16}]
   //                   Orders with NO matching item are left alone: their weight is not touched
   //                   and they are not tagged (whatever the automation rules set stays).
   // DEFAULT_ITEM_OZ   weight of a non-matching item inside an order that DOES contain a
@@ -36,7 +36,7 @@ const CONFIG = {
   weightEnabled: (process.env.WEIGHT_ENABLED || 'true') === 'true',
   weightDryRun: (process.env.WEIGHT_DRY_RUN || 'true') === 'true' && process.env.DRY_RUN !== 'true',
   defaultItemOz: parseFloat(process.env.DEFAULT_ITEM_OZ || '4'),
-  weightRules: JSON.parse(process.env.WEIGHT_RULES || '[{"match":"sweatshirt|crewneck","oz":16}]')
+  weightRules: JSON.parse(process.env.WEIGHT_RULES || '[{"match":"sweatshirt|crewneck|hoodie","oz":16}]')
     .map((r) => ({ re: new RegExp(r.match, 'i'), oz: Number(r.oz), label: r.match })),
   weightTagName: process.env.WEIGHT_TAG_NAME || 'weight_set',
   firstClassMaxOz: 15.99,
