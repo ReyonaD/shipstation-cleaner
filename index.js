@@ -21,6 +21,25 @@ const CONFIG = {
   maxRuntimeMs: parseInt(process.env.MAX_RUNTIME_MS || '600000', 10),
   mode: process.env.MODE || 'incremental',
   orderStatuses: ['awaiting_shipment', 'on_hold'],
+
+  // ---- Weight ----
+  // WEIGHT_ENABLED    "true" to calculate weights (default "true")
+  // WEIGHT_DRY_RUN    "true" = only log weight changes, do not write (default "true")
+  // DEFAULT_ITEM_OZ   weight of any item that matches no rule (default 4, t-shirt)
+  // WEIGHT_RULES      JSON list, first match wins. Matched against item name, SKU and options.
+  //                   default: [{"match":"sweatshirt|crewneck","oz":12}]
+  // WEIGHT_TAG_NAME   tag added after weight is set; orders with it are never re-weighed,
+  //                   so manual weight edits in ShipStation are respected (default "weight_set")
+  weightEnabled: (process.env.WEIGHT_ENABLED || 'true') === 'true',
+  weightDryRun: (process.env.WEIGHT_DRY_RUN || 'true') === 'true' && process.env.DRY_RUN !== 'true',
+  defaultItemOz: parseFloat(process.env.DEFAULT_ITEM_OZ || '4'),
+  weightRules: JSON.parse(process.env.WEIGHT_RULES || '[{"match":"sweatshirt|crewneck","oz":12}]')
+    .map((r) => ({ re: new RegExp(r.match, 'i'), oz: Number(r.oz), label: r.match })),
+  weightTagName: process.env.WEIGHT_TAG_NAME || 'weight_set',
+  firstClassMaxOz: 15.99,
+
+  // DRY_RUN=true blocks ALL writes (option cleaning, weights, tags). For local testing.
+  dryRun: process.env.DRY_RUN === 'true',
 };
 
 const startTime = Date.now();
@@ -101,10 +120,12 @@ async function listOrders({ storeId, status, page, pageSize, modifyDateStart }) 
 }
 
 async function updateOrder(order) {
+  if (CONFIG.dryRun) return null;
   return ssRequest('POST', '/orders/createorder', order);
 }
 
 async function tagOrder(orderId, tagId) {
+  if (CONFIG.dryRun) return null;
   return ssRequest('POST', '/orders/addtag', { orderId, tagId });
 }
 
@@ -163,6 +184,39 @@ function cleanItemOptions(order) {
   return { order, changed, uploadCount };
 }
 
+// Converts a ShipStation weight object to ounces
+function toOunces(w) {
+  if (!w || w.value == null) return 0;
+  const v = Number(w.value) || 0;
+  switch ((w.units || 'ounces').toLowerCase()) {
+    case 'pounds': return v * 16;
+    case 'grams': return v / 28.3495;
+    default: return v;
+  }
+}
+
+// Sums item weights by product type. Only weight is touched:
+// carrier, service, package and dimensions stay exactly as the automation rules set them.
+function calculateWeight(order) {
+  let totalOz = 0;
+  const breakdown = [];
+  for (const item of order.items || []) {
+    if (item.adjustment) continue; // discount / adjustment lines, not physical items
+    const qty = Number(item.quantity) || 0;
+    if (qty <= 0) continue;
+    const text = [
+      item.name,
+      item.sku,
+      ...(item.options || []).map((o) => `${o.name} ${o.value}`),
+    ].join(' ');
+    const rule = CONFIG.weightRules.find((r) => r.re.test(text));
+    const oz = rule ? rule.oz : CONFIG.defaultItemOz;
+    totalOz += oz * qty;
+    breakdown.push(`${qty}x${oz}oz${rule ? ` (${rule.label})` : ''}`);
+  }
+  return { totalOz, breakdown: breakdown.join(' + ') };
+}
+
 // ============== UTIL ==============
 
 function sleep(ms) {
@@ -184,6 +238,7 @@ function timeRemaining() {
 async function main() {
   log('=================================');
   log(`ShipStation Cleaner starting (mode: ${CONFIG.mode})`);
+  if (CONFIG.dryRun) log('*** DRY_RUN: nothing will be written to ShipStation ***');
   log('=================================');
 
   log('[1/3] Fetching Etsy store IDs...');
@@ -198,6 +253,14 @@ async function main() {
   log(`[2/3] Resolving tag '${CONFIG.cleanedTagName}'...`);
   const cleanedTagId = await ensureTag(CONFIG.cleanedTagName);
   log(`  -> Tag ID: ${cleanedTagId}`);
+
+  let weightTagId = null;
+  if (CONFIG.weightEnabled) {
+    weightTagId = await ensureTag(CONFIG.weightTagName);
+    log(`  -> Weight tag '${CONFIG.weightTagName}' ID: ${weightTagId}`);
+    log(`  -> Weight ${CONFIG.dryRun ? 'DRY RUN (global DRY_RUN)' : CONFIG.weightDryRun ? 'DRY RUN (no writes)' : 'LIVE'}, default ${CONFIG.defaultItemOz}oz, rules: ` +
+      CONFIG.weightRules.map((r) => `${r.label}=${r.oz}oz`).join(', '));
+  }
 
   log('[3/3] Scanning stores...');
   const fromDate = daysAgo(CONFIG.backfillDays);
@@ -249,17 +312,56 @@ async function main() {
           totalProcessed++;
           storeProcessed++;
 
-          if (order.tagIds?.includes(cleanedTagId)) {
+          const tags = order.tagIds || [];
+          const needsClean = !tags.includes(cleanedTagId);
+          const needsWeight = CONFIG.weightEnabled && !tags.includes(weightTagId);
+
+          if (!needsClean && !needsWeight) {
             totalSkipped++;
             continue;
           }
 
-          const result = cleanItemOptions(order);
-          if (!result.changed) {
-            try {
-              await tagOrder(order.orderId, cleanedTagId);
-            } catch (e) {
-              log(`    ! tag error ${order.orderNumber}: ${e.message}`);
+          // Calculate weight before cleaning (cleaning strips some options)
+          let weightChange = null;
+          if (needsWeight) {
+            const { totalOz, breakdown } = calculateWeight(order);
+            const currentOz = toOunces(order.weight);
+            if (totalOz > 0 && Math.abs(totalOz - currentOz) > 0.01) {
+              weightChange = { from: currentOz, to: totalOz, breakdown };
+            }
+            const svc = (order.serviceCode || '').toLowerCase();
+            if (totalOz > CONFIG.firstClassMaxOz && svc.includes('first_class')) {
+              log(`    ! WARN ${order.orderNumber}: ${totalOz}oz on First Class (${order.serviceCode}), check service`);
+            }
+          }
+
+          const result = needsClean
+            ? cleanItemOptions(order)
+            : { order, changed: false, uploadCount: 0 };
+
+          let writeWeight = false;
+          if (weightChange) {
+            log(`    ${CONFIG.weightDryRun ? '~ [dry-run]' : '~'} ${order.orderNumber} weight ` +
+              `${weightChange.from}oz -> ${weightChange.to}oz (${weightChange.breakdown})`);
+            if (!CONFIG.weightDryRun) {
+              result.order.weight = { value: weightChange.to, units: 'ounces' };
+              writeWeight = true;
+            }
+          }
+
+          // Tags to add. In dry-run the weight tag is not added, so the order is re-checked live later.
+          const addTags = [];
+          if (needsClean) addTags.push(cleanedTagId);
+          if (needsWeight && !CONFIG.weightDryRun) addTags.push(weightTagId);
+
+          if (!result.changed && !writeWeight) {
+            for (const t of addTags) {
+              try {
+                await tagOrder(order.orderId, t);
+                await sleep(1600);
+              } catch (e) {
+                log(`    ! tag error ${order.orderNumber}: ${e.message}`);
+              }
             }
             totalSkipped++;
             continue;
@@ -277,7 +379,7 @@ async function main() {
             }
           }
 
-          result.order.tagIds = [...(order.tagIds || []), cleanedTagId];
+          result.order.tagIds = [...new Set([...tags, ...addTags])];
 
           try {
             await updateOrder(result.order);
