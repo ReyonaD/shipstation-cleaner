@@ -25,9 +25,12 @@ const CONFIG = {
   // ---- Weight ----
   // WEIGHT_ENABLED    "true" to calculate weights (default "true")
   // WEIGHT_DRY_RUN    "true" = only log weight changes, do not write (default "true")
-  // DEFAULT_ITEM_OZ   weight of any item that matches no rule (default 4, t-shirt)
   // WEIGHT_RULES      JSON list, first match wins. Matched against item name, SKU and options.
   //                   default: [{"match":"sweatshirt|crewneck","oz":16}]
+  //                   Orders with NO matching item are left alone: their weight is not touched
+  //                   and they are not tagged (whatever the automation rules set stays).
+  // DEFAULT_ITEM_OZ   weight of a non-matching item inside an order that DOES contain a
+  //                   matching item, e.g. the t-shirt in "1 sweatshirt + 1 t-shirt" (default 4)
   // WEIGHT_TAG_NAME   tag added after weight is set; orders with it are never re-weighed,
   //                   so manual weight edits in ShipStation are respected (default "weight_set")
   weightEnabled: (process.env.WEIGHT_ENABLED || 'true') === 'true',
@@ -198,8 +201,11 @@ function toOunces(w) {
 
 // Sums item weights by product type. Only weight is touched:
 // carrier, service, package and dimensions stay exactly as the automation rules set them.
+// `matched` is the number of items that hit a WEIGHT_RULES entry; when it is 0 the
+// caller leaves the order's weight alone.
 function calculateWeight(order) {
   let totalOz = 0;
+  let matched = 0;
   const breakdown = [];
   for (const item of order.items || []) {
     if (item.adjustment) continue; // discount / adjustment lines, not physical items
@@ -212,10 +218,11 @@ function calculateWeight(order) {
     ].join(' ');
     const rule = CONFIG.weightRules.find((r) => r.re.test(text));
     const oz = rule ? rule.oz : CONFIG.defaultItemOz;
+    if (rule) matched++;
     totalOz += oz * qty;
     breakdown.push(`${qty}x${oz}oz${rule ? ` (${rule.label})` : ''}`);
   }
-  return { totalOz, breakdown: breakdown.join(' + ') };
+  return { totalOz, matched, breakdown: breakdown.join(' + ') };
 }
 
 // ============== UTIL ==============
@@ -312,25 +319,35 @@ async function main() {
 
         const tags = order.tagIds || [];
         const needsClean = !tags.includes(cleanedTagId);
-        const needsWeight = CONFIG.weightEnabled && !tags.includes(weightTagId);
+        let needsWeight = CONFIG.weightEnabled && !tags.includes(weightTagId);
 
         if (!needsClean && !needsWeight) {
           totalSkipped++;
           continue;
         }
 
-        // Calculate weight before cleaning (cleaning strips some options)
+        // Calculate weight before cleaning (cleaning strips some options).
+        // Orders without any rule-matching item (no sweatshirt) are left exactly as they are.
         let weightChange = null;
         if (needsWeight) {
-          const { totalOz, breakdown } = calculateWeight(order);
-          const currentOz = toOunces(order.weight);
-          if (totalOz > 0 && Math.abs(totalOz - currentOz) > 0.01) {
-            weightChange = { from: currentOz, to: totalOz, breakdown };
+          const { totalOz, matched, breakdown } = calculateWeight(order);
+          if (matched === 0) {
+            needsWeight = false; // nothing to do, and no tag so a future rule can still apply
+          } else {
+            const currentOz = toOunces(order.weight);
+            if (totalOz > 0 && Math.abs(totalOz - currentOz) > 0.01) {
+              weightChange = { from: currentOz, to: totalOz, breakdown };
+            }
+            const svc = (order.serviceCode || '').toLowerCase();
+            if (totalOz > CONFIG.firstClassMaxOz && svc.includes('first_class')) {
+              log(`    ! WARN ${order.orderNumber}: ${totalOz}oz on First Class (${order.serviceCode}), check service`);
+            }
           }
-          const svc = (order.serviceCode || '').toLowerCase();
-          if (totalOz > CONFIG.firstClassMaxOz && svc.includes('first_class')) {
-            log(`    ! WARN ${order.orderNumber}: ${totalOz}oz on First Class (${order.serviceCode}), check service`);
-          }
+        }
+
+        if (!needsClean && !needsWeight) {
+          totalSkipped++;
+          continue;
         }
 
         const result = needsClean

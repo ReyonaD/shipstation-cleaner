@@ -95,7 +95,7 @@ Expected output:
 
 - **Idempotent**: never re-processes the same order (thanks to the `options_cleaned` and `weight_set` tags)
 - **One listing, not one per store**: orders are listed across all stores (2 requests per page of 100) and filtered to Etsy stores in code, instead of 2 requests per store
-- **Weights**: items matching `WEIGHT_RULES` (default `sweatshirt|crewneck` = 16oz (1 lb)) are summed with `DEFAULT_ITEM_OZ` (4oz) for everything else; only the weight is written, service/package/dimensions stay as the automation rules set them. `WEIGHT_DRY_RUN=true` (default) only logs; set it to `false` to write. Orders tagged `weight_set` are never re-weighed, so manual weight edits are kept. `DRY_RUN=true` blocks every write for local testing.
+- **Weights**: only orders that contain at least one item matching `WEIGHT_RULES` (default `sweatshirt|crewneck` = 16oz / 1 lb) get a weight. Orders with no matching item (t-shirts, towels, patches...) are not touched and not tagged. Inside a matching order, non-matching items count `DEFAULT_ITEM_OZ` (4oz) each, e.g. 1 sweatshirt + 1 t-shirt = 20oz. Only the weight is written, service/package/dimensions stay as the automation rules set them. `WEIGHT_DRY_RUN=true` (default) only logs; set it to `false` to write. Orders tagged `weight_set` are never re-weighed, so manual weight edits are kept. `DRY_RUN=true` blocks every write for local testing.
 - **Resume-safe**: if a run times out, the next cron run picks up the remaining orders (sorted by ModifyDate ASC)
 - **Rate limit**: 1.6 second sleep stays within ShipStation's 40 req/min limit
 - **Shipped orders are skipped**: ShipStation API rejects updates to shipped/cancelled orders; only `awaiting_shipment` and `on_hold` are eligible
