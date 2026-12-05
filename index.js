@@ -46,11 +46,15 @@ const CONFIG = {
   // gets no rate at all. Orders over the limit that are still on First Class are moved to
   // this carrier/service. Package type and dimensions are not touched. This is the ONLY
   // case where the script changes a service.
-  // OVERWEIGHT_SERVICE  "carrierCode:serviceCode" (default "ups_walleted:ups_ground_saver",
-  //                     i.e. UPS by ShipStation / UPS Ground Saver). "off" disables it;
-  //                     overweight orders are then only logged as WARN.
+  // OVERWEIGHT_SERVICE  "carrierCode:serviceCode", or "off" (default). When off, overweight
+  //                     orders are only logged as WARN.
+  //                     DEFAULT IS OFF ON PURPOSE: a carrier/service written through the v1 API
+  //                     shows up in the new ShipStation UI as the service name with the OLD
+  //                     carrier (Stamps.com) and "Shipping service not found"; Get Rate then
+  //                     blanks the service. Tested 2026-12-04 with ups_walleted:ups_ground_saver.
+  //                     Use a ShipStation automation rule for the service instead.
   overweightService: (() => {
-    const v = process.env.OVERWEIGHT_SERVICE || 'ups_walleted:ups_ground_saver';
+    const v = process.env.OVERWEIGHT_SERVICE || 'off';
     if (v === 'off') return null;
     const [carrierCode, serviceCode] = v.split(':');
     if (!carrierCode || !serviceCode) throw new Error(`OVERWEIGHT_SERVICE must be "carrierCode:serviceCode" or "off", got "${v}"`);
