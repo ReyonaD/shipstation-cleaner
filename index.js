@@ -41,6 +41,22 @@ const CONFIG = {
   weightTagName: process.env.WEIGHT_TAG_NAME || 'weight_set',
   firstClassMaxOz: 15.99,
 
+  // ---- Overweight First Class ----
+  // USPS First Class Mail cannot carry more than 15.99oz, so a 1 lb sweatshirt left on it
+  // gets no rate at all. Orders over the limit that are still on First Class are moved to
+  // this carrier/service. Package type and dimensions are not touched. This is the ONLY
+  // case where the script changes a service.
+  // OVERWEIGHT_SERVICE  "carrierCode:serviceCode" (default "ups_walleted:ups_ground_saver",
+  //                     i.e. UPS by ShipStation / UPS Ground Saver). "off" disables it;
+  //                     overweight orders are then only logged as WARN.
+  overweightService: (() => {
+    const v = process.env.OVERWEIGHT_SERVICE || 'ups_walleted:ups_ground_saver';
+    if (v === 'off') return null;
+    const [carrierCode, serviceCode] = v.split(':');
+    if (!carrierCode || !serviceCode) throw new Error(`OVERWEIGHT_SERVICE must be "carrierCode:serviceCode" or "off", got "${v}"`);
+    return { carrierCode, serviceCode };
+  })(),
+
   // DRY_RUN=true blocks ALL writes (option cleaning, weights, tags). For local testing.
   dryRun: process.env.DRY_RUN === 'true',
 };
@@ -268,6 +284,8 @@ async function main() {
     log(`  -> Weight tag '${CONFIG.weightTagName}' ID: ${weightTagId}`);
     log(`  -> Weight ${CONFIG.dryRun ? 'DRY RUN (global DRY_RUN)' : CONFIG.weightDryRun ? 'DRY RUN (no writes)' : 'LIVE'}, default ${CONFIG.defaultItemOz}oz, rules: ` +
       CONFIG.weightRules.map((r) => `${r.label}=${r.oz}oz`).join(', '));
+    log(`  -> Overweight First Class (> ${CONFIG.firstClassMaxOz}oz) -> ` +
+      (CONFIG.overweightService ? `${CONFIG.overweightService.carrierCode}/${CONFIG.overweightService.serviceCode}` : 'off (WARN only)'));
   }
 
   log('[3/3] Scanning orders...');
@@ -321,31 +339,36 @@ async function main() {
         const needsClean = !tags.includes(cleanedTagId);
         let needsWeight = CONFIG.weightEnabled && !tags.includes(weightTagId);
 
-        if (!needsClean && !needsWeight) {
-          totalSkipped++;
-          continue;
-        }
-
         // Calculate weight before cleaning (cleaning strips some options).
         // Orders without any rule-matching item (no sweatshirt) are left exactly as they are.
         let weightChange = null;
+        let finalOz = toOunces(order.weight); // weight the order will have after this run
         if (needsWeight) {
           const { totalOz, matched, breakdown } = calculateWeight(order);
           if (matched === 0) {
             needsWeight = false; // nothing to do, and no tag so a future rule can still apply
           } else {
-            const currentOz = toOunces(order.weight);
-            if (totalOz > 0 && Math.abs(totalOz - currentOz) > 0.01) {
-              weightChange = { from: currentOz, to: totalOz, breakdown };
+            if (totalOz > 0 && Math.abs(totalOz - finalOz) > 0.01) {
+              weightChange = { from: finalOz, to: totalOz, breakdown };
             }
-            const svc = (order.serviceCode || '').toLowerCase();
-            if (totalOz > CONFIG.firstClassMaxOz && svc.includes('first_class')) {
-              log(`    ! WARN ${order.orderNumber}: ${totalOz}oz on First Class (${order.serviceCode}), check service`);
-            }
+            finalOz = totalOz;
           }
         }
 
-        if (!needsClean && !needsWeight) {
+        // First Class cannot carry > 15.99oz (no rate at all), so move such orders to the
+        // configured service. Checked on every order, tagged or not, so a heavy order that
+        // ends up on First Class later is fixed too. Package and dimensions are untouched.
+        let serviceChange = null;
+        if (CONFIG.weightEnabled && finalOz > CONFIG.firstClassMaxOz &&
+            (order.serviceCode || '').toLowerCase().includes('first_class')) {
+          if (CONFIG.overweightService) {
+            serviceChange = CONFIG.overweightService;
+          } else {
+            log(`    ! WARN ${order.orderNumber}: ${finalOz}oz on First Class (${order.serviceCode}), check service`);
+          }
+        }
+
+        if (!needsClean && !needsWeight && !serviceChange) {
           totalSkipped++;
           continue;
         }
@@ -364,12 +387,24 @@ async function main() {
           }
         }
 
+        let writeService = false;
+        if (serviceChange) {
+          log(`    ${CONFIG.weightDryRun ? '~ [dry-run]' : '~'} ${order.orderNumber} service ` +
+            `${order.carrierCode}/${order.serviceCode} -> ${serviceChange.carrierCode}/${serviceChange.serviceCode} ` +
+            `(${finalOz}oz over First Class limit)`);
+          if (!CONFIG.weightDryRun) {
+            result.order.carrierCode = serviceChange.carrierCode;
+            result.order.serviceCode = serviceChange.serviceCode;
+            writeService = true;
+          }
+        }
+
         // Tags to add. In dry-run the weight tag is not added, so the order is re-checked live later.
         const addTags = [];
         if (needsClean) addTags.push(cleanedTagId);
         if (needsWeight && !CONFIG.weightDryRun) addTags.push(weightTagId);
 
-        if (!result.changed && !writeWeight) {
+        if (!result.changed && !writeWeight && !writeService) {
           for (const t of addTags) {
             try {
               await tagOrder(order.orderId, t);
